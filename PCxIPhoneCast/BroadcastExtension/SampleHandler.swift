@@ -3,6 +3,8 @@ import ReplayKit
 import VideoToolbox
 import Network
 import CoreImage
+import CoreMedia
+import AudioToolbox
 
 final class SampleHandler: RPBroadcastSampleHandler {
     private var session: VTCompressionSession?
@@ -12,12 +14,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var width: Int32 = 0
     private var height: Int32 = 0
     private var forceNextKeyframe = false
+    private var inFlightPackets = 0
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var pool: CVPixelBufferPool?
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         do {
-            let l = try NWListener(using: .tcp, on: 23456)
+            let tcpOpts = NWProtocolTCP.Options()
+            tcpOpts.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOpts)
+            let l = try NWListener(using: params, on: 23456)
             l.newConnectionHandler = { [weak self] conn in
                 self?.acceptClient(conn)
             }
@@ -53,6 +59,10 @@ final class SampleHandler: RPBroadcastSampleHandler {
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
+        if sampleBufferType == .audioApp {
+            handleAudio(sampleBuffer)
+            return
+        }
         guard sampleBufferType == .video,
               var pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
@@ -76,6 +86,88 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         VTCompressionSessionEncodeFrame(s, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
                                         duration: .invalid, frameProperties: frameProps, sourceFrameRefcon: nil, infoFlagsOut: nil)
+    }
+
+    private func handleAudio(_ sampleBuffer: CMSampleBuffer) {
+        guard !clients.isEmpty,
+              let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmt) else {
+            return
+        }
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM else { return }
+
+        var blockBuffer: CMBlockBuffer?
+        var ablSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: &ablSize, bufferListOut: nil,
+            bufferListSize: 0, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: 0, blockBufferOut: &blockBuffer
+        )
+        let ablRaw = UnsafeMutableRawPointer.allocate(byteCount: max(ablSize, MemoryLayout<AudioBufferList>.size),
+                                                      alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { ablRaw.deallocate() }
+        let abl = ablRaw.assumingMemoryBound(to: AudioBufferList.self)
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: abl,
+            bufferListSize: ablSize, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, blockBufferOut: &blockBuffer
+        )
+        guard status == noErr else { return }
+
+        let bufs = UnsafeMutableAudioBufferListPointer(abl)
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let isBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
+        let channels = max(1, Int(asbd.mChannelsPerFrame))
+        let sampleRate = UInt32(asbd.mSampleRate)
+
+        var pcmOut = Data()
+        if isFloat && asbd.mBitsPerChannel == 32 {
+            if isNonInterleaved && bufs.count >= channels {
+                let frameCount = Int(bufs[0].mDataByteSize) / 4
+                pcmOut.reserveCapacity(frameCount * channels * 2)
+                for i in 0..<frameCount {
+                    for ch in 0..<channels {
+                        guard let ptr = bufs[ch].mData else { continue }
+                        var val = ptr.assumingMemoryBound(to: Float.self)[i]
+                        val = max(-1.0, min(1.0, val))
+                        var s16 = Int16(val * 32767.0).littleEndian
+                        pcmOut.append(UnsafeBufferPointer(start: &s16, count: 1))
+                    }
+                }
+            } else if let ptr = bufs[0].mData {
+                let count = Int(bufs[0].mDataByteSize) / 4
+                pcmOut.reserveCapacity(count * 2)
+                let fptr = ptr.assumingMemoryBound(to: Float.self)
+                for i in 0..<count {
+                    let val = max(-1.0, min(1.0, fptr[i]))
+                    var s16 = Int16(val * 32767.0).littleEndian
+                    pcmOut.append(UnsafeBufferPointer(start: &s16, count: 1))
+                }
+            }
+        } else if !isFloat && asbd.mBitsPerChannel == 16 && !isNonInterleaved, let ptr = bufs[0].mData {
+            let count = Int(bufs[0].mDataByteSize) / 2
+            if isBigEndian {
+                pcmOut.reserveCapacity(count * 2)
+                let sptr = ptr.assumingMemoryBound(to: Int16.self)
+                for i in 0..<count {
+                    var s16 = Int16(bigEndian: sptr[i]).littleEndian
+                    pcmOut.append(UnsafeBufferPointer(start: &s16, count: 1))
+                }
+            } else {
+                pcmOut.append(ptr.assumingMemoryBound(to: UInt8.self), count: Int(bufs[0].mDataByteSize))
+            }
+        }
+
+        guard !pcmOut.isEmpty else { return }
+        var payload = Data()
+        var srBE = sampleRate.bigEndian
+        var chBE = UInt16(channels).bigEndian
+        payload.append(UnsafeBufferPointer(start: &srBE, count: 1))
+        payload.append(UnsafeBufferPointer(start: &chBE, count: 1))
+        payload.append(pcmOut)
+        sendFramed(type: 0x02, data: payload, isKeyframe: false)
     }
 
     private func rotatePixelBuffer(_ src: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CVPixelBuffer? {
@@ -127,22 +219,34 @@ final class SampleHandler: RPBroadcastSampleHandler {
         )
         guard status == noErr, let sess = s else { return }
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Main_AutoLevel)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 8_000_000))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 60))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1.0))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 6_000_000))
         VTCompressionSessionPrepareToEncodeFrames(sess)
         session = sess
         forceNextKeyframe = true
     }
 
-    fileprivate func sendAnnexB(_ data: Data) {
+    fileprivate func sendFramed(type: UInt8, data: Data, isKeyframe: Bool) {
         queue.async { [weak self] in
             guard let self = self, !self.clients.isEmpty else { return }
+            if type == 0x01 && !isKeyframe && self.inFlightPackets > 2 {
+                return
+            }
+            var packet = Data([type])
             var len = UInt32(data.count).bigEndian
-            var packet = Data(bytes: &len, count: 4)
+            packet.append(UnsafeBufferPointer(start: &len, count: 1))
             packet.append(data)
             for c in self.clients {
-                c.send(content: packet, completion: .contentProcessed { _ in })
+                self.inFlightPackets += 1
+                c.send(content: packet, completion: .contentProcessed { [weak self] _ in
+                    self?.queue.async {
+                        self?.inFlightPackets = max(0, (self?.inFlightPackets ?? 1) - 1)
+                    }
+                })
             }
         }
     }
@@ -161,10 +265,12 @@ private func encodeCallback(
     var annexB = Data()
     let startCode = Data([0x00, 0x00, 0x00, 0x01])
 
+    var isKeyframe = false
     if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
        let first = attachments.first,
        (first[kCMSampleAttachmentKey_NotSync] as? Bool ?? false) == false,
        let fmt = CMSampleBufferGetFormatDescription(sb) {
+        isKeyframe = true
         var spsPtr: UnsafePointer<UInt8>?
         var spsSize: Int = 0
         var ppsPtr: UnsafePointer<UInt8>?
@@ -194,6 +300,6 @@ private func encodeCallback(
     }
 
     if !annexB.isEmpty {
-        handler.sendAnnexB(annexB)
+        handler.sendFramed(type: 0x01, data: annexB, isKeyframe: isKeyframe)
     }
 }
