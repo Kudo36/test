@@ -14,9 +14,11 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var width: Int32 = 0
     private var height: Int32 = 0
     private var forceNextKeyframe = false
-    private var inFlightPackets = 0
+    private var lastOrientation: UInt32 = 1
+    private var inFlightVideo = 0
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var pool: CVPixelBufferPool?
+    private let maxDimension: Int = 1280
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         do {
@@ -56,6 +58,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
         conn.start(queue: queue)
         clients.append(conn)
         forceNextKeyframe = true
+        let orientByte = Data([UInt8(lastOrientation & 0xFF)])
+        sendFramed(type: 0x03, data: orientByte, isKeyframe: true)
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
@@ -67,10 +71,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
               var pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
+        var curOrient: UInt32 = 1
         if let rawOrient = CMGetAttachment(sampleBuffer, key: RPVideoSampleOrientationKey as CFString, attachmentModeOut: nil) as? NSNumber,
-           let cgOrient = CGImagePropertyOrientation(rawValue: rawOrient.uint32Value),
-           cgOrient != .up {
-            pixelBuffer = rotatePixelBuffer(pixelBuffer, orientation: cgOrient) ?? pixelBuffer
+           let cgOrient = CGImagePropertyOrientation(rawValue: rawOrient.uint32Value) {
+            curOrient = cgOrient.rawValue
+        }
+        if curOrient != lastOrientation {
+            lastOrientation = curOrient
+            sendFramed(type: 0x03, data: Data([UInt8(curOrient & 0xFF)]), isKeyframe: true)
+        }
+        let rawW = CVPixelBufferGetWidth(pixelBuffer)
+        let rawH = CVPixelBufferGetHeight(pixelBuffer)
+        if curOrient != 1 || max(rawW, rawH) > maxDimension {
+            pixelBuffer = transformPixelBuffer(pixelBuffer, orientation: CGImagePropertyOrientation(rawValue: curOrient) ?? .up) ?? pixelBuffer
         }
         let w = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let h = Int32(CVPixelBufferGetHeight(pixelBuffer))
@@ -170,12 +183,21 @@ final class SampleHandler: RPBroadcastSampleHandler {
         sendFramed(type: 0x02, data: payload, isKeyframe: false)
     }
 
-    private func rotatePixelBuffer(_ src: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CVPixelBuffer? {
-        let ci = CIImage(cvPixelBuffer: src).oriented(orientation)
+    private func transformPixelBuffer(_ src: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CVPixelBuffer? {
+        var ci = CIImage(cvPixelBuffer: src)
+        if orientation != .up {
+            ci = ci.oriented(orientation)
+        }
         let extent = ci.extent
-        let w = Int(extent.width)
-        let h = Int(extent.height)
-        guard w > 0, h > 0 else { return nil }
+        let maxSide = max(extent.width, extent.height)
+        let scale = maxSide > CGFloat(maxDimension) ? CGFloat(maxDimension) / maxSide : 1.0
+        if scale < 1.0 {
+            ci = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        }
+        let scaledExtent = ci.extent
+        // H.264 requires even dimensions
+        let w = max(2, (Int(scaledExtent.width) / 2) * 2)
+        let h = max(2, (Int(scaledExtent.height) / 2) * 2)
         if pool == nil || width != Int32(w) || height != Int32(h) {
             var newPool: CVPixelBufferPool?
             let attrs: [String: Any] = [
@@ -192,7 +214,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         guard CVPixelBufferPoolCreatePixelBuffer(nil, p, &dst) == kCVReturnSuccess, let outBuf = dst else {
             return nil
         }
-        let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+        let shifted = ci.transformed(by: CGAffineTransform(translationX: -scaledExtent.origin.x, y: -scaledExtent.origin.y))
         ciContext.render(shifted, to: outBuf)
         return outBuf
     }
@@ -224,7 +246,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 60))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1.0))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 6_000_000))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 4_000_000))
         VTCompressionSessionPrepareToEncodeFrames(sess)
         session = sess
         forceNextKeyframe = true
@@ -233,7 +255,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     fileprivate func sendFramed(type: UInt8, data: Data, isKeyframe: Bool) {
         queue.async { [weak self] in
             guard let self = self, !self.clients.isEmpty else { return }
-            if type == 0x01 && !isKeyframe && self.inFlightPackets > 2 {
+            if type == 0x01 && !isKeyframe && self.inFlightVideo > 3 {
                 return
             }
             var packet = Data([type])
@@ -241,12 +263,16 @@ final class SampleHandler: RPBroadcastSampleHandler {
             packet.append(UnsafeBufferPointer(start: &len, count: 1))
             packet.append(data)
             for c in self.clients {
-                self.inFlightPackets += 1
-                c.send(content: packet, completion: .contentProcessed { [weak self] _ in
-                    self?.queue.async {
-                        self?.inFlightPackets = max(0, (self?.inFlightPackets ?? 1) - 1)
-                    }
-                })
+                if type == 0x01 {
+                    self.inFlightVideo += 1
+                    c.send(content: packet, completion: .contentProcessed { [weak self] _ in
+                        self?.queue.async {
+                            self?.inFlightVideo = max(0, (self?.inFlightVideo ?? 1) - 1)
+                        }
+                    })
+                } else {
+                    c.send(content: packet, completion: .contentProcessed { _ in })
+                }
             }
         }
     }
