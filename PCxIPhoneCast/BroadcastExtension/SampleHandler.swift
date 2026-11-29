@@ -2,6 +2,7 @@ import Foundation
 import ReplayKit
 import VideoToolbox
 import Network
+import CoreImage
 
 final class SampleHandler: RPBroadcastSampleHandler {
     private var session: VTCompressionSession?
@@ -11,6 +12,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var width: Int32 = 0
     private var height: Int32 = 0
     private var forceNextKeyframe = false
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var pool: CVPixelBufferPool?
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         do {
@@ -51,8 +54,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard sampleBufferType == .video,
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+              var pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
+        }
+        if let rawOrient = CMGetAttachment(sampleBuffer, key: RPVideoSampleOrientationKey as CFString, attachmentModeOut: nil) as? NSNumber,
+           let cgOrient = CGImagePropertyOrientation(rawValue: rawOrient.uint32Value),
+           cgOrient != .up {
+            pixelBuffer = rotatePixelBuffer(pixelBuffer, orientation: cgOrient) ?? pixelBuffer
         }
         let w = Int32(CVPixelBufferGetWidth(pixelBuffer))
         let h = Int32(CVPixelBufferGetHeight(pixelBuffer))
@@ -68,6 +76,33 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         VTCompressionSessionEncodeFrame(s, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
                                         duration: .invalid, frameProperties: frameProps, sourceFrameRefcon: nil, infoFlagsOut: nil)
+    }
+
+    private func rotatePixelBuffer(_ src: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CVPixelBuffer? {
+        let ci = CIImage(cvPixelBuffer: src).oriented(orientation)
+        let extent = ci.extent
+        let w = Int(extent.width)
+        let h = Int(extent.height)
+        guard w > 0, h > 0 else { return nil }
+        if pool == nil || width != Int32(w) || height != Int32(h) {
+            var newPool: CVPixelBufferPool?
+            let attrs: [String: Any] = [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: w,
+                kCVPixelBufferHeightKey as String: h,
+                kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+            ]
+            CVPixelBufferPoolCreate(nil, nil, attrs as CFDictionary, &newPool)
+            pool = newPool
+        }
+        guard let p = pool else { return nil }
+        var dst: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(nil, p, &dst) == kCVReturnSuccess, let outBuf = dst else {
+            return nil
+        }
+        let shifted = ci.transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+        ciContext.render(shifted, to: outBuf)
+        return outBuf
     }
 
     private func setupEncoder(width w: Int32, height h: Int32) {
