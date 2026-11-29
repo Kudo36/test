@@ -5,15 +5,24 @@ import Network
 
 final class SampleHandler: RPBroadcastSampleHandler {
     private var session: VTCompressionSession?
-    private var conn: NWConnection?
+    private var listener: NWListener?
+    private var clients: [NWConnection] = []
     private let queue = DispatchQueue(label: "pcxiphone.broadcast")
     private var width: Int32 = 0
     private var height: Int32 = 0
+    private var forceNextKeyframe = false
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
-        let c = NWConnection(host: "127.0.0.1", port: 23457, using: .tcp)
-        c.start(queue: queue)
-        conn = c
+        do {
+            let l = try NWListener(using: .tcp, on: 23456)
+            l.newConnectionHandler = { [weak self] conn in
+                self?.acceptClient(conn)
+            }
+            l.start(queue: queue)
+            listener = l
+        } catch {
+            // Port bind failure
+        }
     }
 
     override func broadcastFinished() {
@@ -21,8 +30,23 @@ final class SampleHandler: RPBroadcastSampleHandler {
             VTCompressionSessionInvalidate(s)
             session = nil
         }
-        conn?.cancel()
-        conn = nil
+        for c in clients { c.cancel() }
+        clients.removeAll()
+        listener?.cancel()
+        listener = nil
+    }
+
+    private func acceptClient(_ conn: NWConnection) {
+        conn.stateUpdateHandler = { [weak self] state in
+            if case .cancelled = state {
+                self?.queue.async { self?.clients.removeAll { $0 === conn } }
+            } else if case .failed = state {
+                self?.queue.async { self?.clients.removeAll { $0 === conn } }
+            }
+        }
+        conn.start(queue: queue)
+        clients.append(conn)
+        forceNextKeyframe = true
     }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
@@ -37,8 +61,13 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         guard let s = session else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        var frameProps: CFDictionary?
+        if forceNextKeyframe {
+            forceNextKeyframe = false
+            frameProps = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary
+        }
         VTCompressionSessionEncodeFrame(s, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
-                                        duration: .invalid, frameProperties: nil, sourceFrameRefcon: nil, infoFlagsOut: nil)
+                                        duration: .invalid, frameProperties: frameProps, sourceFrameRefcon: nil, infoFlagsOut: nil)
     }
 
     private func setupEncoder(width w: Int32, height h: Int32) {
@@ -68,13 +97,19 @@ final class SampleHandler: RPBroadcastSampleHandler {
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 8_000_000))
         VTCompressionSessionPrepareToEncodeFrames(sess)
         session = sess
+        forceNextKeyframe = true
     }
 
     fileprivate func sendAnnexB(_ data: Data) {
-        var len = UInt32(data.count).bigEndian
-        var packet = Data(bytes: &len, count: 4)
-        packet.append(data)
-        conn?.send(content: packet, completion: .contentProcessed { _ in })
+        queue.async { [weak self] in
+            guard let self = self, !self.clients.isEmpty else { return }
+            var len = UInt32(data.count).bigEndian
+            var packet = Data(bytes: &len, count: 4)
+            packet.append(data)
+            for c in self.clients {
+                c.send(content: packet, completion: .contentProcessed { _ in })
+            }
+        }
     }
 }
 
