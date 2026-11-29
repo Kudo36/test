@@ -185,8 +185,15 @@ final class SampleHandler: RPBroadcastSampleHandler {
 
     private func transformPixelBuffer(_ src: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> CVPixelBuffer? {
         var ci = CIImage(cvPixelBuffer: src)
-        if orientation != .up {
-            ci = ci.oriented(orientation)
+        // RPVideoSampleOrientationKey .left (8) and .right (6) are inverse of CIImage.oriented
+        let mappedOrient: CGImagePropertyOrientation
+        switch orientation {
+        case .left: mappedOrient = .right
+        case .right: mappedOrient = .left
+        default: mappedOrient = orientation
+        }
+        if mappedOrient != .up {
+            ci = ci.oriented(mappedOrient)
         }
         let extent = ci.extent
         let maxSide = max(extent.width, extent.height)
