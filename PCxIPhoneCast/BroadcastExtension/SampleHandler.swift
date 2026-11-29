@@ -1,0 +1,129 @@
+import Foundation
+import ReplayKit
+import VideoToolbox
+import Network
+
+final class SampleHandler: RPBroadcastSampleHandler {
+    private var session: VTCompressionSession?
+    private var conn: NWConnection?
+    private let queue = DispatchQueue(label: "pcxiphone.broadcast")
+    private var width: Int32 = 0
+    private var height: Int32 = 0
+
+    override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        let c = NWConnection(host: "127.0.0.1", port: 23457, using: .tcp)
+        c.start(queue: queue)
+        conn = c
+    }
+
+    override func broadcastFinished() {
+        if let s = session {
+            VTCompressionSessionInvalidate(s)
+            session = nil
+        }
+        conn?.cancel()
+        conn = nil
+    }
+
+    override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
+        guard sampleBufferType == .video,
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+        let w = Int32(CVPixelBufferGetWidth(pixelBuffer))
+        let h = Int32(CVPixelBufferGetHeight(pixelBuffer))
+        if session == nil || w != width || h != height {
+            setupEncoder(width: w, height: h)
+        }
+        guard let s = session else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        VTCompressionSessionEncodeFrame(s, imageBuffer: pixelBuffer, presentationTimeStamp: pts,
+                                        duration: .invalid, frameProperties: nil, sourceFrameRefcon: nil, infoFlagsOut: nil)
+    }
+
+    private func setupEncoder(width w: Int32, height h: Int32) {
+        if let s = session {
+            VTCompressionSessionInvalidate(s)
+        }
+        width = w
+        height = h
+        var s: VTCompressionSession?
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let status = VTCompressionSessionCreate(
+            allocator: nil,
+            width: w,
+            height: h,
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: encodeCallback,
+            refcon: refcon,
+            compressionSessionOut: &s
+        )
+        guard status == noErr, let sess = s else { return }
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 8_000_000))
+        VTCompressionSessionPrepareToEncodeFrames(sess)
+        session = sess
+    }
+
+    fileprivate func sendAnnexB(_ data: Data) {
+        var len = UInt32(data.count).bigEndian
+        var packet = Data(bytes: &len, count: 4)
+        packet.append(data)
+        conn?.send(content: packet, completion: .contentProcessed { _ in })
+    }
+}
+
+private func encodeCallback(
+    outputCallbackRefCon: UnsafeMutableRawPointer?,
+    sourceFrameRefCon: UnsafeMutableRawPointer?,
+    status: OSStatus,
+    infoFlags: VTEncodeInfoFlags,
+    sampleBuffer: CMSampleBuffer?
+) {
+    guard status == noErr, let refcon = outputCallbackRefCon, let sb = sampleBuffer else { return }
+    let handler = Unmanaged<SampleHandler>.fromOpaque(refcon).takeUnretainedValue()
+
+    var annexB = Data()
+    let startCode = Data([0x00, 0x00, 0x00, 0x01])
+
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
+       let first = attachments.first,
+       (first[kCMSampleAttachmentKey_NotSync] as? Bool ?? false) == false,
+       let fmt = CMSampleBufferGetFormatDescription(sb) {
+        var spsPtr: UnsafePointer<UInt8>?
+        var spsSize: Int = 0
+        var ppsPtr: UnsafePointer<UInt8>?
+        var ppsSize: Int = 0
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: &spsPtr, parameterSetSizeOut: &spsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 1, parameterSetPointerOut: &ppsPtr, parameterSetSizeOut: &ppsSize, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+        if let s = spsPtr { annexB.append(startCode); annexB.append(s, count: spsSize) }
+        if let p = ppsPtr { annexB.append(startCode); annexB.append(p, count: ppsSize) }
+    }
+
+    guard let dataBuf = CMSampleBufferGetDataBuffer(sb) else { return }
+    var totalLen: Int = 0
+    var ptr: UnsafeMutablePointer<Int8>?
+    CMBlockBufferGetDataPointer(dataBuf, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &ptr)
+    guard let raw = ptr else { return }
+
+    var offset = 0
+    while offset + 4 <= totalLen {
+        var naluLen: UInt32 = 0
+        memcpy(&naluLen, raw.advanced(by: offset), 4)
+        naluLen = CFSwapInt32BigToHost(naluLen)
+        offset += 4
+        if offset + Int(naluLen) > totalLen { break }
+        annexB.append(startCode)
+        annexB.append(UnsafeRawPointer(raw.advanced(by: offset)).assumingMemoryBound(to: UInt8.self), count: Int(naluLen))
+        offset += Int(naluLen)
+    }
+
+    if !annexB.isEmpty {
+        handler.sendAnnexB(annexB)
+    }
+}

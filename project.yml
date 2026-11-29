@@ -1,0 +1,33 @@
+name: PCxIPhoneCast
+options:
+  bundleIdPrefix: com.tienminh
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.4"
+targets:
+  PCxIPhoneCast:
+    type: application
+    platform: iOS
+    sources:
+      - path: PCxIPhoneCast
+        excludes:
+          - BroadcastExtension/**
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tienminh.pcxiphonecast
+        INFOPLIST_FILE: PCxIPhoneCast/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PCxIPhoneCast/PCxIPhoneCast.entitlements
+        SWIFT_VERSION: "5.0"
+    dependencies:
+      - target: BroadcastExtension
+  BroadcastExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PCxIPhoneCast/BroadcastExtension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.tienminh.pcxiphonecast.broadcast
+        INFOPLIST_FILE: PCxIPhoneCast/BroadcastExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PCxIPhoneCast/PCxIPhoneCast.entitlements
+        SWIFT_VERSION: "5.0"
