@@ -18,7 +18,8 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var inFlightVideo = 0
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var pool: CVPixelBufferPool?
-    private let maxDimension: Int = 1280
+    // Zero keeps the ReplayKit source at its native pixel dimensions.
+    private let maxDimension: Int = 0
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         do {
@@ -82,7 +83,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         let rawW = CVPixelBufferGetWidth(pixelBuffer)
         let rawH = CVPixelBufferGetHeight(pixelBuffer)
-        if curOrient != 1 || max(rawW, rawH) > maxDimension {
+        if curOrient != 1 || (maxDimension > 0 && max(rawW, rawH) > maxDimension) {
             pixelBuffer = transformPixelBuffer(pixelBuffer, orientation: CGImagePropertyOrientation(rawValue: curOrient) ?? .up) ?? pixelBuffer
         }
         let w = Int32(CVPixelBufferGetWidth(pixelBuffer))
@@ -197,7 +198,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
         }
         let extent = ci.extent
         let maxSide = max(extent.width, extent.height)
-        let scale = maxSide > CGFloat(maxDimension) ? CGFloat(maxDimension) / maxSide : 1.0
+        let scale = (maxDimension > 0 && maxSide > CGFloat(maxDimension)) ? CGFloat(maxDimension) / maxSide : 1.0
         if scale < 1.0 {
             ci = ci.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         }
@@ -253,7 +254,9 @@ final class SampleHandler: RPBroadcastSampleHandler {
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 60))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1.0))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 4_000_000))
+        let targetBitRate = min(12_000_000, max(4_000_000, Int(w) * Int(h) * 60 * 45 / 1000))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate,
+                             value: NSNumber(value: targetBitRate))
         VTCompressionSessionPrepareToEncodeFrames(sess)
         session = sess
         forceNextKeyframe = true
