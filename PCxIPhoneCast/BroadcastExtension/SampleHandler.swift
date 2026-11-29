@@ -18,7 +18,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     private var inFlightVideo = 0
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private var pool: CVPixelBufferPool?
-    private let maxDimension: Int = 1920
+    private let maxDimension: Int = 1280
 
     override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
         do {
@@ -248,12 +248,12 @@ final class SampleHandler: RPBroadcastSampleHandler {
         )
         guard status == noErr, let sess = s else { return }
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_Baseline_AutoLevel)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 0))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: 60))
         VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: 1.0))
-        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 10_000_000))
+        VTSessionSetProperty(sess, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: 4_000_000))
         VTCompressionSessionPrepareToEncodeFrames(sess)
         session = sess
         forceNextKeyframe = true
@@ -262,7 +262,7 @@ final class SampleHandler: RPBroadcastSampleHandler {
     fileprivate func sendFramed(type: UInt8, data: Data, isKeyframe: Bool) {
         queue.async { [weak self] in
             guard let self = self, !self.clients.isEmpty else { return }
-            if type == 0x01 && !isKeyframe && self.inFlightVideo > 3 {
+            if type == 0x01 && !isKeyframe && self.inFlightVideo > 1 {
                 return
             }
             var packet = Data([type])
